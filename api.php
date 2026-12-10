@@ -43,6 +43,10 @@ function out(array $d, int $code = 200): void {
 }
 function fail(string $msg, int $code = 400): void {
     $d = ['ok' => false, 'error' => $msg];
+    // always record the real reason in the server log (Render → Logs) so failures can be diagnosed
+    $raw = trim((string)($GLOBALS['LAST_ERR'] ?? ''));
+    $host = parse_url((string)($_POST['url'] ?? ''), PHP_URL_HOST) ?: '-';
+    error_log('[saveclip] ' . ($_REQUEST['action'] ?? '-') . ' ' . $host . ' ' . $code . ' ' . $msg . ($raw !== '' ? ' | ' . str_replace("\n", ' ⏎ ', substr($raw, -900)) : ''));
     if (getenv('DEBUG_GET') === '1') { $d['status'] = $code; $d['raw'] = substr((string)($GLOBALS['LAST_ERR'] ?? ''), -1500); $code = 200; }
     out($d, $code);
 }
@@ -124,12 +128,29 @@ if ($action === 'prepare') {
              '--merge-output-format', 'mp4', '--remux-video', 'mp4', '--max-filesize', MAX_FILESIZE,
              '--ffmpeg-location', FFMPEG_DIR, '-o', $base . '.%(ext)s', '--print', 'after_move:filepath', '--print', 'before_dl:title', $url];
     if (MAX_DURATION) array_splice($args, 0, 0, ['--match-filter', 'duration<=' . MAX_DURATION . ' | !duration']);
-    [$code, $stdout, $err] = ytdlp($args, 840);
-    $lines = array_values(array_filter(array_map('trim', explode("\n", $stdout))));
-    $path = '';
-    foreach (array_reverse($lines) as $l) if (str_starts_with($l, TMP) && is_file($l)) { $path = $l; break; }
-    if (!$path) foreach (glob($base . '.*') ?: [] as $g) if (!str_ends_with($g, '.json')) $path = $g;
-    if ($code !== 0 || !$path || !is_file($path)) { foreach (glob($base . '*') ?: [] as $g) @unlink($g); fail(friendly($err), 422); }
+    // Attempt 1: best video+audio merged. If the platform refuses (e.g. YouTube 403 on split streams),
+    // attempt 2 asks YouTube through other player clients, attempt 3 takes a ready-made single file (no merge).
+    $attempts = [
+        $args,
+        array_merge(['--extractor-args', 'youtube:player_client=default,tv,web_safari,mweb'], $args),
+        array_merge(['--extractor-args', 'youtube:player_client=default,tv,web_safari,mweb'], array_map(fn($a) => $a === $fmt ? "b[height<=$q]/b[width<=$q]/b" : $a, $args)),
+    ];
+    $started = time(); $errs = []; $path = ''; $lines = [];
+    foreach ($attempts as $i => $try) {
+        if ($i > 0 && time() - $started > 600) break;                       // keep inside the request time limit
+        foreach (glob($base . '*') ?: [] as $g) @unlink($g);
+        [$code, $stdout, $err] = ytdlp($try, 840 - (time() - $started));
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $stdout))));
+        $path = '';
+        foreach (array_reverse($lines) as $l) if (str_starts_with($l, TMP) && is_file($l)) { $path = $l; break; }
+        if (!$path) foreach (glob($base . '.*') ?: [] as $g) if (!str_ends_with($g, '.json')) $path = $g;
+        if ($code === 0 && $path && is_file($path)) break;
+        $errs[] = 'try' . ($i + 1) . ': ' . trim(substr($err, -600));
+        $path = '';
+        $le = strtolower($err);
+        if (str_contains($le, 'does not pass filter') || str_contains($le, 'private') || str_contains($le, 'unavailable') || str_contains($le, 'removed')) break;   // retrying won't help
+    }
+    if (!$path) { foreach (glob($base . '*') ?: [] as $g) @unlink($g); $GLOBALS['LAST_ERR'] = implode(' || ', $errs); fail(friendly(end($errs) ?: ''), 422); }
     $title = $lines[0] ?? 'video';
     if (str_starts_with($title, TMP)) $title = 'video';
     $nice = trim(preg_replace('/[\\\\\/:*?"<>|\x00-\x1F]+/u', ' ', $title)) ?: 'video';
@@ -177,6 +198,7 @@ function ytdlp(array $args, int $timeout): array {
 function friendly(string $err): string {
     $e = strtolower($err);
     return match (true) {
+        str_contains($e, '403') || str_contains($e, 'forbidden') || str_contains($e, 'not a bot') => 'The platform blocked the download from our server right now. Please try again in a few minutes or try another video.',
         str_contains($e, 'private') || str_contains($e, 'login') || str_contains($e, 'sign in') || str_contains($e, 'cookies') => 'This video is private or needs a login, so it can\'t be downloaded.',
         str_contains($e, 'age') && str_contains($e, 'restrict') => 'This video is age-restricted and can\'t be downloaded.',
         str_contains($e, 'unavailable') || str_contains($e, 'not found') || str_contains($e, '404') || str_contains($e, 'removed') => 'This video is unavailable or was removed.',
@@ -184,6 +206,7 @@ function friendly(string $err): string {
         str_contains($e, 'max-filesize') || str_contains($e, 'larger than max') => 'This video is too large at that quality — try a lower one.',
         str_contains($e, 'does not pass filter') => 'This video is too long to download here.',
         str_contains($e, 'rate') && str_contains($e, 'limit') => 'The platform is busy right now. Please try again in a few minutes.',
+        str_contains($e, 'requested format') => 'That quality isn\'t available for this video — choose another quality.',
         str_contains($e, 'live') => 'Live streams can\'t be downloaded until they end.',
         default => 'We couldn\'t get this video. Check the link is public and try again.',
     };
