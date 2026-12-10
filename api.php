@@ -127,7 +127,7 @@ if ($action === 'prepare') {
     $args = ['--no-simulate', '--no-playlist', '--no-warnings', '--no-part', '-f', $fmt, '-S', "res:$q,vcodec:h264,acodec:m4a",
              '--merge-output-format', 'mp4', '--remux-video', 'mp4', '--max-filesize', MAX_FILESIZE,
              '--ffmpeg-location', FFMPEG_DIR, '-o', $base . '.%(ext)s', '--print', 'after_move:filepath', '--print', 'before_dl:title', $url];
-    if (MAX_DURATION) array_splice($args, 0, 0, ['--match-filter', 'duration<=' . MAX_DURATION . ' | !duration']);
+    if (MAX_DURATION) array_splice($args, 0, 0, ['--match-filter', 'duration <=? ' . MAX_DURATION]);
     // Attempt 1: best video+audio merged. If the platform refuses (e.g. YouTube 403 on split streams),
     // attempt 2 asks YouTube through other player clients, attempt 3 takes a ready-made single file (no merge).
     $attempts = [
